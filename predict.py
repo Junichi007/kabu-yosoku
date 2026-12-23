@@ -1,68 +1,133 @@
 """日本株の短期候補を採点する(個人の検証用)。
-朝、東京市場が開く前に実行する。寄り付きで買い、当日の引けで売る想定。
-
-使い方: Windowsでは run.bat をダブルクリックする
+東京市場が開く前に実行する。寄り付きで買い、当日の引けで売る想定。
 """
-import json
+import html
+import io
 import os
+import re
+import time
+import urllib.request
 from datetime import datetime, timedelta
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
+import jpholiday
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-# 対象銘柄(自由に増減できる)
-STOCKS = {
-    "7203.T": "トヨタ自動車", "6758.T": "ソニーグループ", "8035.T": "東京エレクトロン",
-    "6857.T": "アドバンテスト", "9984.T": "ソフトバンクグループ", "8306.T": "三菱UFJ",
-    "6501.T": "日立製作所", "7974.T": "任天堂", "9983.T": "ファーストリテイリング",
-    "4063.T": "信越化学", "8058.T": "三菱商事", "6861.T": "キーエンス",
-    "7011.T": "三菱重工", "9432.T": "NTT", "4502.T": "武田薬品",
-}
 US = {"^GSPC": "sp500", "^IXIC": "nasdaq", "^SOX": "sox", "^VIX": "vix", "JPY=X": "usdjpy"}
+BETA_TO = ["sp500", "sox", "usdjpy"]   # 銘柄ごとの感応度を測る指標
 
-COST = 0.002      # 往復の手数料+スリッページの仮定(0.2%)
+MIN_TURNOVER = 5e8   # 直近20日の平均売買代金がこれ未満の銘柄は除く(5億円)
+COST = 0.002         # 往復の手数料+スリッページの仮定(0.2%)
 TOP_N = 3
-TEST_DAYS = 250   # 検証する営業日数
-RETRAIN = 20      # 何日ごとに学習し直すか
+TEST_DAYS = 250
+RETRAIN = 20
+BATCH = 200
+HISTORY = "history.csv"
 JST = ZoneInfo("Asia/Tokyo")
+
+JPX_PAGE = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
+JPX_FILE = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
+
+
+def http_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def parse_universe(table):
+    """内国株式(プライム・スタンダード・グロース)だけを {ティッカー: 銘柄名} にする"""
+    table = table[table["市場・商品区分"].astype(str).str.contains("内国株式")]
+    return {f"{str(c).strip()}.T": str(n) for c, n in zip(table["コード"], table["銘柄名"])}
+
+
+def load_universe():
+    url = JPX_FILE
+    try:
+        m = re.search(r'href="([^"]*data_j\.xls)"', http_get(JPX_PAGE).decode("utf-8", "ignore"))
+        if m:
+            url = urljoin(JPX_PAGE, m.group(1))
+    except OSError as e:
+        print(f"一覧ページを読めなかったため既定のURLを使います: {e}")
+    return parse_universe(pd.read_excel(io.BytesIO(http_get(url))))
+
+
+def clean(df):
+    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Open", "Close"])
+    df.index = pd.to_datetime(df.index.date)
+    return df
 
 
 def fetch(tickers):
     import yfinance as yf
     out = {}
-    for t in tickers:
-        df = yf.Ticker(t).history(period="5y", auto_adjust=True)
-        if df.empty:
-            print(f"取得できませんでした: {t}")
-            continue
-        df.index = pd.to_datetime(df.index.date)
-        out[t] = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+
+    def download(names):
+        for i in range(0, len(names), BATCH):
+            batch = names[i:i + BATCH]
+            raw = yf.download(batch, period="3y", auto_adjust=True, group_by="ticker",
+                              threads=True, progress=False)
+            for t in batch:
+                if t in raw.columns.get_level_values(0):
+                    df = clean(raw[t])
+                    if len(df) > 150:
+                        out[t] = df
+            print(f"取得中: {min(i + BATCH, len(names))}/{len(names)}", flush=True)
+            time.sleep(3)
+
+    download(tickers)
+    missing = [t for t in tickers if t not in out]
+    if missing:
+        time.sleep(60)
+        download(missing)
     return out
 
 
-def target_date(last_bar, now):
-    """次に予測する東京の営業日(土日のみ考慮。祝日は未対応)"""
-    today = pd.Timestamp(now.date())
-    d = today if today > last_bar and now.hour < 9 else max(today, last_bar) + timedelta(days=1)
-    while d.weekday() >= 5:
+def fetch_us():
+    import yfinance as yf
+    out = {}
+    for t in US:
+        df = yf.Ticker(t).history(period="3y", auto_adjust=True)
+        if df.empty:
+            raise RuntimeError(f"米国データを取得できませんでした: {t}")
+        out[t] = clean(df)
+    return out
+
+
+def is_open(d):
+    """東京市場の営業日か(土日・祝日・年末年始を除く)"""
+    year_end = (d.month, d.day) in [(12, 31), (1, 1), (1, 2), (1, 3)]
+    return d.weekday() < 5 and not year_end and not jpholiday.is_holiday(d.date())
+
+
+def target_date(now):
+    d = pd.Timestamp(now.date())
+    if now.hour >= 9:
+        d += timedelta(days=1)
+    while not is_open(d):
         d += timedelta(days=1)
     return d
 
 
-def us_features(data):
+def us_features(us):
     frames = []
     for ticker, name in US.items():
-        c = data[ticker]["Close"]
+        c = us[ticker]["Close"]
         frames.append(pd.DataFrame({f"{name}_1d": c.pct_change(), f"{name}_5d": c.pct_change(5)}))
-    return pd.concat(frames, axis=1).sort_index().ffill().dropna()
+    f = pd.concat(frames, axis=1).sort_index().ffill().dropna()
+    f.index = f.index.astype("datetime64[ns]")
+    f.index.name = "us_date"
+    return f.reset_index()
 
 
-def stock_features(df, next_day):
+def stock_features(df, us, next_day):
     df = df.copy()
+    df.index = df.index.astype("datetime64[ns]")
     df.loc[next_day] = np.nan  # 予測対象の日(値はまだ無い)
     c, v = df["Close"], df["Volume"]
     diff = c.diff()
@@ -75,39 +140,42 @@ def stock_features(df, next_day):
         "ma25_gap": c / c.rolling(25).mean() - 1,
         "rsi": up / (up + down),
         "vol_ratio": v / v.rolling(20).mean().replace(0, np.nan),
-    }).shift(1)  # 前日までの情報だけを使う(未来のデータを混ぜない)
+        "turnover": (c * v).rolling(20).mean(),
+    }).shift(1)  # 前日までの情報だけを使う
     f["target"] = df["Close"] / df["Open"] - 1
+    f.index = f.index.astype("datetime64[ns]")
     f.index.name = "date"
+    f = pd.merge_asof(f.reset_index(), us, left_on="date", right_on="us_date",
+                      allow_exact_matches=False)
+    # 米国の動きに対するこの銘柄の反応の強さ x 前日の米国の動き
+    for name in BETA_TO:
+        x = f[f"{name}_1d"]
+        beta = f["target"].rolling(120, min_periods=80).cov(x) / x.rolling(120, min_periods=80).var()
+        f[f"{name}_effect"] = beta.shift(1) * x
     return f
 
 
-def build(data, next_day):
-    us = us_features(data)
-    us.index.name = "us_date"
+def build(data, us, next_day):
+    usf = us_features(us)
+    last_bar = next_day
     rows = []
-    for code in STOCKS:
-        if code not in data:
+    for code, df in data.items():
+        df = df[df.index < last_bar]
+        if len(df) < 150:
             continue
-        df = data[code][data[code].index < next_day]
-        f = stock_features(df, next_day).reset_index()
-        # 日付の形式(精度)をそろえないと結合に失敗する
-        right = us.reset_index()
-        f["date"] = f["date"].astype("datetime64[ns]")
-        right["us_date"] = right["us_date"].astype("datetime64[ns]")
-        # 東京の日付より「前」の米国の終値を結び付ける
-        f = pd.merge_asof(f, right, left_on="date", right_on="us_date",
-                          allow_exact_matches=False)
+        f = stock_features(df, usf, next_day)
+        f = f[f["turnover"] >= MIN_TURNOVER].drop(columns=["us_date", "turnover"])
         f["code"] = code
         rows.append(f)
     panel = pd.concat(rows, ignore_index=True)
-    cols = [c for c in panel.columns if c not in ("date", "us_date", "code", "target")]
+    cols = [c for c in panel.columns if c not in ("date", "code", "target")]
     panel = panel.replace([np.inf, -np.inf], np.nan).dropna(subset=cols)
+    panel = panel[panel["target"].isna() | (panel["target"].abs() < 0.35)]  # 異常値を除く
     return panel, cols
 
 
 def fit(train, cols):
     model = make_pipeline(StandardScaler(), Ridge(alpha=100.0))
-    # 銘柄ごとの感応度の違い(例: 半導体株とSOX)は、この単純なモデルでは区別しない
     model.fit(train[cols], train["target"].clip(-0.1, 0.1))
     return model
 
@@ -119,50 +187,82 @@ def backtest(panel, cols):
     for i in range(0, len(days), RETRAIN):
         block = days[i:i + RETRAIN]
         model = fit(hist[hist["date"] < block[0]], cols)
-        for d in block:
-            day = hist[hist["date"] == d]
-            top = day.assign(score=model.predict(day[cols])).nlargest(TOP_N, "score")
-            picks.append(top["target"].mean() - COST)
+        test = hist[hist["date"].isin(block)]
+        test = test.assign(score=model.predict(test[cols]))
+        for _, day in test.groupby("date"):
+            picks.append(day.nlargest(TOP_N, "score")["target"].mean() - COST)
             market.append(day["target"].mean() - COST)
     p, m = np.array(picks), np.array(market)
     return {
         "days": len(p),
-        "win_rate": round(float((p > 0).mean()), 3),
-        "avg_return": round(float(p.mean()), 5),
-        "total_return": round(float(np.prod(1 + p) - 1), 3),
-        "benchmark_total": round(float(np.prod(1 + m) - 1), 3),
+        "win_rate": float((p > 0).mean()),
+        "avg_return": float(p.mean()),
+        "total_return": float(np.prod(1 + p) - 1),
+        "benchmark_total": float(np.prod(1 + m) - 1),
     }
 
 
-def run(data, now):
-    last_bar = max(data[c].index.max() for c in STOCKS if c in data)
-    if last_bar.date() == now.date() and (now.hour, now.minute) < (15, 45):
-        last_bar = max(i for c in STOCKS if c in data for i in data[c].index if i.date() < now.date())
-    next_day = target_date(last_bar, now)
-    panel, cols = build(data, next_day)
+def update_history(history, data, picks, next_day, now):
+    """過去の候補に結果を書き込み、寄り付き前の実行なら今日の候補を追加する"""
+    history = history.copy()
+    for i, r in history[history["ret"].isna()].iterrows():
+        d, df = pd.Timestamp(r["date"]), data.get(f"{r['code']}.T")
+        if df is not None and d in df.index:
+            history.loc[i, "ret"] = df.loc[d, "Close"] / df.loc[d, "Open"] - 1 - COST
+    date = str(next_day.date())
+    before_open = next_day.date() == now.date() and now.hour < 9
+    if before_open and date not in set(history["date"]):
+        new = pd.DataFrame([{"date": date, **p, "ret": np.nan} for p in picks])
+        history = new if history.empty else pd.concat([history, new], ignore_index=True)
+    return history
+
+
+def load_history():
+    if os.path.exists(HISTORY):
+        return pd.read_csv(HISTORY, dtype={"code": str, "date": str})
+    return pd.DataFrame(columns=["date", "code", "name", "score", "ret"])
+
+
+def run(data, us, names, now):
+    # 取引中の未確定の値は使わない
+    today = pd.Timestamp(now.date())
+    if (now.hour, now.minute) < (15, 45):
+        data = {c: df[df.index < today] for c, df in data.items()}
+    next_day = target_date(now)
+    panel, cols = build(data, us, next_day)
     result = backtest(panel, cols)
     model = fit(panel.dropna(subset=["target"]), cols)
-    today = panel[panel["date"] == next_day]
-    today = today.assign(score=model.predict(today[cols])).nlargest(TOP_N, "score")
-    return {
-        "date": str(next_day.date()),
-        "picks": [{"code": r.code.replace(".T", ""), "name": STOCKS[r.code],
-                   "score": round(float(r.score), 5)} for r in today.itertuples()],
-        "backtest": result,
-    }
+    cand = panel[panel["date"] == next_day]
+    count = len(cand)
+    cand = cand.assign(score=model.predict(cand[cols])).nlargest(TOP_N, "score")
+    picks = [{"code": r.code.replace(".T", ""), "name": names[r.code],
+              "score": float(r.score)} for r in cand.itertuples()]
+    history = update_history(load_history(), data, picks, next_day, now)
+    return {"date": str(next_day.date()), "picks": picks, "backtest": result,
+            "count": count}, history
 
 
-def to_html(out, now):
+def to_html(out, history, now):
     b = out["backtest"]
-    picks = "".join(
-        f"<li><b>{p['name']}</b> <small>{p['code']}</small><span>{p['score']:+.2%}</span></li>"
-        for p in out["picks"])
-    stats = "".join(f"<li>{k}<span>{v}</span></li>" for k, v in [
+    li = lambda left, right: f"<li>{left}<span>{right}</span></li>"
+    name = lambda p: f"<b>{html.escape(p['name'])}</b> <small>{p['code']}</small>"
+    picks = "".join(li(name(p), f"{p['score']:+.2%}") for p in out["picks"])
+    stats = "".join(li(k, v) for k, v in [
         ("勝率", f"{b['win_rate']:.1%}"),
         ("1日の平均損益", f"{b['avg_return']:+.2%}"),
         ("累計損益", f"{b['total_return']:+.1%}"),
-        ("対象全銘柄を買った場合", f"{b['benchmark_total']:+.1%}"),
+        ("対象銘柄の平均", f"{b['benchmark_total']:+.1%}"),
     ])
+    done = history.dropna(subset=["ret"])
+    if len(done):
+        record = (li("判定済み", f"{len(done)}件") + li("勝率", f"{(done['ret'] > 0).mean():.1%}")
+                  + li("1件の平均損益", f"{done['ret'].mean():+.2%}"))
+    else:
+        record = li("まだ結果はありません", "")
+    rows = "".join(
+        li(f"<small>{r['date'][5:]}</small> {name(r)}",
+           "結果待ち" if pd.isna(r["ret"]) else f"{r['ret']:+.2%}")
+        for r in history.iloc[::-1].head(30).to_dict("records"))
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
@@ -172,18 +272,30 @@ def to_html(out, now):
 body{{font-family:-apple-system,sans-serif;max-width:32em;margin:auto;padding:16px}}
 ul{{list-style:none;padding:0}}
 li{{display:flex;gap:8px;padding:12px 0;border-bottom:1px solid #8884}}
-span{{margin-left:auto}}
+span{{margin-left:auto;white-space:nowrap}}
 </style>
 <h1>{out['date']} の候補</h1><ul>{picks}</ul>
+<p><small>{out['count']}銘柄から選定</small></p>
+<h2>実際の的中記録</h2><ul>{record}</ul><ul>{rows}</ul>
 <h2>過去{b['days']}営業日の検証(コスト込み)</h2><ul>{stats}</ul>
 <p><small>作成: {now:%m/%d %H:%M}。予測は外れることがあります。投資は自己判断で行ってください。</small></p>
 </html>"""
 
 
-if __name__ == "__main__":
+def main():
     now = datetime.now(JST)
-    out = run(fetch(list(STOCKS) + list(US)), now)
+    names = load_universe()
+    data = fetch(list(names))
+    print(f"取得できた銘柄: {len(data)}/{len(names)}")
+    if len(data) < 0.8 * len(names):
+        raise RuntimeError("取得できた銘柄が少なすぎるため中止します")
+    out, history = run(data, fetch_us(), names, now)
+    history.to_csv(HISTORY, index=False)
     os.makedirs("public", exist_ok=True)
     with open("public/index.html", "w", encoding="utf-8") as f:
-        f.write(to_html(out, now))
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+        f.write(to_html(out, history, now))
+    print(out)
+
+
+if __name__ == "__main__":
+    main()
