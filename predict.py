@@ -31,7 +31,7 @@ HISTORY = "history.csv"
 JST = ZoneInfo("Asia/Tokyo")
 
 JPX_PAGE = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
-JPX_FILE = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
+JPX_FILE = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
 
 
 def http_get(url):
@@ -49,7 +49,7 @@ def parse_universe(table):
 def load_universe():
     url = JPX_FILE
     try:
-        m = re.search(r'href="([^"]*data_j\.xls)"', http_get(JPX_PAGE).decode("utf-8", "ignore"))
+        m = re.search(r'href="([^"]*data_j\.xlsx?)"', http_get(JPX_PAGE).decode("utf-8", "ignore"))
         if m:
             url = urljoin(JPX_PAGE, m.group(1))
     except OSError as e:
