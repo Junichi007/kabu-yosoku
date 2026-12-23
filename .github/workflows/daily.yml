@@ -3,6 +3,7 @@ name: daily-predict
 on:
   schedule:
     - cron: "30 21 * * 0-4"   # UTC。日本時間の月〜金 6:30
+    - cron: "30 7 * * 1-5"    # 日本時間の月〜金 16:30(大引け後)
   workflow_dispatch:          # 手動実行ボタン
 
 permissions:
