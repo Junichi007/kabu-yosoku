@@ -90,8 +90,12 @@ def build(data, next_day):
             continue
         df = data[code][data[code].index < next_day]
         f = stock_features(df, next_day).reset_index()
+        # 日付の形式(精度)をそろえないと結合に失敗する
+        right = us.reset_index()
+        f["date"] = f["date"].astype("datetime64[ns]")
+        right["us_date"] = right["us_date"].astype("datetime64[ns]")
         # 東京の日付より「前」の米国の終値を結び付ける
-        f = pd.merge_asof(f, us.reset_index(), left_on="date", right_on="us_date",
+        f = pd.merge_asof(f, right, left_on="date", right_on="us_date",
                           allow_exact_matches=False)
         f["code"] = code
         rows.append(f)
